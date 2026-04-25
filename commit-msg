@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+commit_msg_file="$1"
+
+git_name="$(git config user.name)"
+git_email="$(git config user.email)"
+signing_key="$(git config user.signingkey 2>/dev/null || true)"
+gpg_format="$(git config gpg.format 2>/dev/null || echo "openpgp")"
+
+if [[ -z "$git_name" || -z "$git_email" ]]; then
+    echo "ERROR: git user.name and user.email must be configured." >&2
+    exit 1
+fi
+
+if [[ -z "$signing_key" ]]; then
+    echo "ERROR: git user.signingkey must be configured." >&2
+    exit 1
+fi
+
+sob_pattern="^Signed-off-by: .+ <.+>$"
+sob_line="$(grep -E "$sob_pattern" "$commit_msg_file" | tail -1)" || true
+
+if [[ -z "$sob_line" ]]; then
+    echo "ERROR: Commit message must contain a Signed-off-by line." >&2
+    echo "  Expected: Signed-off-by: $git_name <$git_email>" >&2
+    exit 1
+fi
+
+expected_sob="Signed-off-by: $git_name <$git_email>"
+if [[ "$sob_line" != "$expected_sob" ]]; then
+    echo "ERROR: Signed-off-by does not match your git identity." >&2
+    echo "  Found:    $sob_line" >&2
+    echo "  Expected: $expected_sob" >&2
+    exit 1
+fi
+
+commit_signing="$(git config commit.gpgsign 2>/dev/null || echo "false")"
+if [[ "$commit_signing" != "true" ]]; then
+    echo "ERROR: commit.gpgsign must be set to true." >&2
+    exit 1
+fi
+
+key_id="$signing_key"
+
+if [[ "$gpg_format" == "openpgp" ]]; then
+    key_uids="$(gpg --with-colons --list-keys "$key_id" 2>/dev/null | grep '^uid:' || true)"
+
+    if [[ -z "$key_uids" ]]; then
+        echo "ERROR: GPG key '$key_id' not found in keyring." >&2
+        exit 1
+    fi
+
+    if ! echo "$key_uids" | grep -q "$git_name"; then
+        echo "ERROR: GPG key '$key_id' does not contain user.name '$git_name'." >&2
+        exit 1
+    fi
+
+    if ! echo "$key_uids" | grep -q "$git_email"; then
+        echo "ERROR: GPG key '$key_id' does not contain user.email '$git_email'." >&2
+        exit 1
+    fi
+
+elif [[ "$gpg_format" == "ssh" ]]; then
+    allowed_signers="$(git config gpg.ssh.allowedSignersFile 2>/dev/null || true)"
+
+    if [[ -z "$allowed_signers" || ! -f "$allowed_signers" ]]; then
+        echo "ERROR: gpg.ssh.allowedSignersFile must be configured and exist for SSH signing." >&2
+        exit 1
+    fi
+
+    if ! grep -q "$git_email" "$allowed_signers"; then
+        echo "ERROR: SSH signing key not associated with '$git_email' in allowed signers file." >&2
+        exit 1
+    fi
+
+elif [[ "$gpg_format" == "x509" ]]; then
+    cert_email="$(gpgsm --with-colons --list-keys "$key_id" 2>/dev/null | grep '^uid:' | head -1 || true)"
+
+    if [[ -z "$cert_email" ]]; then
+        echo "ERROR: X.509 certificate '$key_id' not found." >&2
+        exit 1
+    fi
+
+    if ! echo "$cert_email" | grep -q "$git_email"; then
+        echo "ERROR: X.509 certificate '$key_id' does not match user.email '$git_email'." >&2
+        exit 1
+    fi
+
+else
+    echo "ERROR: Unsupported gpg.format '$gpg_format'." >&2
+    exit 1
+fi
+
+echo "commit-msg hook: identity verified (Signed-off-by + $gpg_format key match)."
